@@ -86,6 +86,7 @@ LineDetailRecordId and DepartureTime. It maps before-04:00 local starts to the
 previous licensing day and 24:00–27:59 values, requiring exact minute alignment.
 It abstains for duplicate/ambiguous mapping rows, multiple plan rows in one
 slot, missing mapping, invalid values, and SIRI frame/date/time disagreement.
+Mapping-aware report scoping preserves contradictory assignments with the same full licensing identity, even when their scheduled time or calendar date disagrees. The DB query also includes the previous licensing-date prefix for early-morning plans, still bounded by the report cap. Unrelated previous-day assignments remain outside the denominator. Mapped replays require a fresh version-3 collection with the same mapping; older prefiltered replays may have discarded contradictory evidence and cannot be promoted.
 No mapping file means no identity claim or GPS inspection; the stored-link and
 same-slot diagnostics remain available. Do not use a current file to map an old
 GTFS plan. Same-date archive availability and origin provenance must be verified
@@ -98,11 +99,11 @@ The normalized replay JSON contains `scope` (service_date, operator_ref,
 line_ref or null), `complete_scope: true`, `backend` (stride or stride-lite),
 `plans`, `reports`, `fixes`, and `fetched_assignment_ids`. The latter
 explicitly distinguishes a completed empty archive fetch from an unfetched one.
-The collector generates this format; deterministic synthetic examples are in
+The collector generates this format with `report_scope_version: 3`; deterministic synthetic examples are in
 tests/test_ride_quality.py. A backend's response is not an independent
 observation of actual service.
 
-Output (local JSON, schema_version=2, algorithm_version=2):
+Output (local JSON, schema_version=3, algorithm_version=3):
 - `scope`, `source`, `fix_limit`, `generated_at_utc`, `artifact_sha256`.
   The fingerprint is SHA-256 of sorted canonical JSON excluding the fingerprint
   itself and generation timestamp. It changes with relevant input/evidence;
@@ -143,7 +144,7 @@ Output (local JSON, schema_version=2, algorithm_version=2):
 ## Acceptance and current limits
 
 Tests cover 2×2 clock-slot collisions, duplicate planned identities, date
-offset, wrong raw identity, exact/multiple/missing reports, midnight, malformed
+offset, conflicting previous licensing-day identity times, wrong raw identity, exact/multiple/missing reports, midnight, malformed
 refs, invalid/duplicate/conflicting GPS, impossible motion, stale boundaries,
 cap, snapshot status, incomplete replay, immutability and SQL SELECT
 scope/caps on a small relational fixture. A late fix is re-evaluated from

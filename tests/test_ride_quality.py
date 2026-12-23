@@ -219,6 +219,81 @@ class RideQualityTest(unittest.TestCase):
             self.assertNotEqual(result.exit_code, 0)
             self.assertEqual(out.read_bytes(), original)
 
+    def test_overnight_replay_preserves_conflicting_mapped_identity(self):
+        p = plan(journey="opaque", start="2026-12-06T23:00:00Z", end="2026-12-06T23:10:00Z")
+        exact = report(journey="2026-12-06-123", start=p["start_time"], stored=None)
+        conflicting = report(20, journey=exact["journey_ref"], start="2026-12-06T23:30:00Z", stored=None)
+        unrelated = report(30, journey="2026-12-06-456", start=conflicting["start_time"], stored=None)
+        with tempfile.TemporaryDirectory() as d:
+            src, mapping = Path(d)/"replay.json", Path(d)/"TripIdToDate.txt"
+            mapping.write_text("LineDetailRecordId,FromDate,Todate,TripId,DayInWeek,DepartureTime\n"
+                               "39,06/12/2026 00:00:00,06/12/2026 00:00:00,123,1,25:00\n")
+            _, metadata = load_bridge(mapping, SCOPE["service_date"], SCOPE["service_date"], [p])
+            for i, reports in enumerate(([exact, unrelated], [exact, conflicting, unrelated])):
+                out = Path(d)/("report-{}.json".format(i))
+                src.write_text(json.dumps({"scope": SCOPE, "complete_scope": True,
+                    "report_scope_version": 3, "plans": [p], "reports": reports,
+                    "mapping": metadata, "fixes": [], "fetched_assignment_ids": [10]}))
+                args = ["ride-quality", "--service-date", SCOPE["service_date"], "--operator-ref", "5",
+                    "--line-ref", "39", "--replay", str(src), "--output", str(out),
+                    "--trip-id-to-date", str(mapping), "--mapping-feed-date", SCOPE["service_date"]]
+                result = CliRunner().invoke(siri, args)
+                self.assertEqual(result.exit_code, 0, result.output)
+                artifact = json.loads(out.read_text())
+                match = artifact["results"][0]["match"]
+                if i == 0:
+                    self.assertEqual(match["status"], "mapped_single")
+                    self.assertEqual(artifact["unmatched_siri_assignments"], [])
+                else:
+                    self.assertEqual(match["status"], "unknown")
+                    self.assertIn("conflicting-identity-times", match["reasons"])
+                    self.assertEqual(len(artifact["unmatched_siri_assignments"]), 2)
+            # Earlier collectors irreversibly filtered out contradictory rows.
+            old = json.loads(src.read_text())
+            del old["report_scope_version"]
+            src.write_text(json.dumps(old))
+            out = Path(d)/"old-report.json"
+            args[args.index("--output")+1] = str(out)
+            result = CliRunner().invoke(siri, args)
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertFalse(out.exists())
+
+    def test_collector_does_not_fetch_gps_for_overnight_conflict(self):
+        # Mock the API at the HTTP boundary; verify actual collector output.
+        import io
+        import sys
+        from unittest.mock import patch
+        from scripts import build_ride_quality_replay as collector
+        start = "2026-12-06T23:00:00Z"
+        planned = dict(id=1, gtfs_route_id=19, journey_ref="opaque", start_time=start,
+                       end_time="2026-12-06T23:10:00Z", gtfs_route__date=SCOPE["service_date"],
+                       gtfs_route__operator_ref=5, gtfs_route__line_ref=39)
+        def api_report(i, identity, when):
+            return dict(id=i, journey_ref=identity, scheduled_start_time=when,
+                        siri_route__operator_ref=5, siri_route__line_ref=39,
+                        gtfs_ride_id=None, first_vehicle_location_id=None, last_vehicle_location_id=None)
+        assigned = [api_report(10, "2026-12-06-123", start),
+                    api_report(20, "2026-12-06-123", "2026-12-06T23:30:00Z"),
+                    api_report(30, "2026-12-06-456", "2026-12-06T23:30:00Z")]
+        with tempfile.TemporaryDirectory() as d:
+            output, mapping = Path(d)/"collected.json", Path(d)/"TripIdToDate.txt"
+            mapping.write_text("LineDetailRecordId,FromDate,Todate,TripId,DayInWeek,DepartureTime\n"
+                               "39,06/12/2026 00:00:00,06/12/2026 00:00:00,123,1,25:00\n")
+            argv = ["collector", "--api-base", "https://example.invalid", "--backend", "stride",
+                    "--service-date", SCOPE["service_date"], "--operator-ref", "5", "--line-ref", "39",
+                    "--trip-id-to-date", str(mapping), "--mapping-feed-date", SCOPE["service_date"],
+                    "--output", str(output)]
+            with patch.object(sys, "argv", argv), patch.object(collector.time, "sleep"), patch.object(
+                    collector.urllib.request, "urlopen", side_effect=[
+                        io.BytesIO(json.dumps([planned]).encode()),
+                        io.BytesIO(json.dumps(assigned).encode())]) as http:
+                collector.main()
+                self.assertEqual(http.call_count, 2)
+            data = json.loads(output.read_text())
+            self.assertEqual(data["report_scope_version"], 3)
+            self.assertEqual([r["id"] for r in data["reports"]], [10, 20])
+            self.assertEqual(data["fetched_assignment_ids"], [])
+
     def test_incomplete_replay_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d)/"replay.json"
@@ -277,11 +352,17 @@ class SourceSQLTest(unittest.TestCase):
         INSERT INTO gtfs_data VALUES ('2026-12-07',1,NULL);
         """)
         params = {**SCOPE, "limit": 100, "window_start": "2026-12-06",
-                  "window_end": "2026-12-09", "journey_date_prefix": "2026-12-07-%"}
+                  "window_end": "2026-12-09", "journey_date_prefix": "2026-12-07-%", "overnight_date_prefix": "2026-12-07-%"}
         plans = [dict(r) for r in db.execute(PLAN_SQL, params)]
         reports = [dict(r) for r in db.execute(REPORT_SQL, params)]
         self.assertEqual([p["id"] for p in plans], [1, 2])
         self.assertEqual([r["id"] for r in reports], [10, 20])
+        # A prior licensing-day reference with a corrupted timestamp outside
+        # the scan window must still reach the mapped-identity filter.
+        db.execute("INSERT INTO siri_ride VALUES (40,1,'2026-12-06-123','2026-12-01T23:30:00Z',NULL,NULL,NULL)")
+        self.assertEqual([r["id"] for r in db.execute(REPORT_SQL, params)], [10, 20])
+        revised = {**params, "overnight_date_prefix": "2026-12-06-%"}
+        self.assertEqual([r["id"] for r in db.execute(REPORT_SQL, revised)], [10, 20, 40])
         self.assertEqual(len(list(db.execute(GTFS_STATUS_SQL, params))), 1)
         sql = FIX_SQL.replace("IN :ride_ids", "IN (:first, :second)")
         fixes = [dict(r) for r in db.execute(sql, {"first": 10, "second": 20, "fix_limit": 2})]

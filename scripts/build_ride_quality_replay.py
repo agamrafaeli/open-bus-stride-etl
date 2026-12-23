@@ -84,12 +84,13 @@ def main():
         "gtfs_route__line_refs": args.line_ref, "gtfs_route__date_from": args.service_date,
         "gtfs_route__date_to": args.service_date, "gtfs_route__route_type": "3"}, 2000)
         if row["gtfs_route__operator_ref"] == args.operator_ref]
-    reports = relevant_reports(plans, [report(row) for row in get("/siri_rides/list", {
+    raw_reports = [report(row) for row in get("/siri_rides/list", {
         "siri_route__line_refs": args.line_ref, "scheduled_start_time_from": lo.isoformat(),
-        "scheduled_start_time_to": (hi-dt.timedelta(milliseconds=1)).isoformat()}, 10000)], scope)
+        "scheduled_start_time_to": (hi-dt.timedelta(milliseconds=1)).isoformat()}, 10000)]
     if bool(args.trip_id_to_date) != bool(args.mapping_feed_date):
         ap.error("provide both mapping path and capture date")
     bridge, metadata = load_bridge(args.trip_id_to_date, args.mapping_feed_date, args.service_date, plans) if args.trip_id_to_date else (None, None)
+    reports = relevant_reports(plans, raw_reports, scope, bridge=bridge)
     # Preflight selects only official-mapping-supported unique assignments.
     results, _ = assess(plans, reports, lambda ids, limit: {}, bridge=bridge)
     eligible = [x["match"]["siri_ride_id"] for x in results if x["match"]["status"] == "mapped_single"]
@@ -109,7 +110,7 @@ def main():
     fixes = [{"id": r["id"], "ride_id": r["siri_ride__id"], "recorded_at_time": r["recorded_at_time"],
               "lat": r["lat"], "lon": r["lon"], "snapshot_id": r.get("siri_snapshot__snapshot_id"),
               "snapshot_status": snapshots.get(r.get("siri_snapshot__snapshot_id"))} for r in raw]
-    data = {"scope": scope, "complete_scope": True, "backend": args.backend, "plans": plans,
+    data = {"scope": scope, "complete_scope": True, "report_scope_version": 3, "backend": args.backend, "plans": plans,
             "reports": reports, "fetched_assignment_ids": eligible, "fixes": fixes,
             "request_count": count, "mapping": metadata}
     with args.output.open("x", encoding="utf-8") as f:

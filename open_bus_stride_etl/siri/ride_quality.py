@@ -6,7 +6,7 @@ import math
 import re
 from collections import Counter, defaultdict
 
-VERSION = 2
+VERSION = 3
 MAX_GAP_SECONDS = 180
 MAX_SPEED_MPS = 40
 UTC = dt.timezone.utc

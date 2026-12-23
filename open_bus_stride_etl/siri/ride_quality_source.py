@@ -5,7 +5,8 @@ from collections import defaultdict
 
 import pytz
 
-from .ride_quality import day, slot, siri_identity, timestamp
+from .ride_quality import day, plan_identity, slot, siri_identity, timestamp
+from .trip_id_bridge import licensing_slot
 
 PLAN_SQL = """
 SELECT g.id, g.gtfs_route_id, g.journey_ref, g.start_time, g.end_time,
@@ -24,7 +25,8 @@ FROM siri_ride s JOIN siri_route r ON s.siri_route_id = r.id
 WHERE r.operator_ref = :operator_ref
   AND (:line_ref IS NULL OR r.line_ref = :line_ref)
   AND ((s.scheduled_start_time >= :window_start AND s.scheduled_start_time < :window_end)
-       OR s.journey_ref LIKE :journey_date_prefix)
+       OR s.journey_ref LIKE :journey_date_prefix
+       OR s.journey_ref LIKE :overnight_date_prefix)
 ORDER BY s.id LIMIT :limit
 """
 FIX_SQL = """
@@ -54,9 +56,10 @@ def in_scope(plan, date, op, line):
             and (line is None or plan.get("line_ref") == line))
 
 
-def relevant_reports(plans, reports, scope):
+def relevant_reports(plans, reports, scope, bridge=None):
     slots = {slot(p) for p in plans} - {None}
     ids = {p["id"] for p in plans}
+    identities = {plan_identity(p, bridge) for p in plans} - {None}
     result = []
     for r in reports:
         if r.get("operator_ref") != scope["operator_ref"] or (
@@ -66,7 +69,7 @@ def relevant_reports(plans, reports, scope):
         # Keep same-date reports even with malformed reference and same civil day.
         when = timestamp(r.get("start_time"))
         civil_day = when.astimezone(pytz.timezone("Asia/Jerusalem")).date().isoformat() if when else None
-        if ((raw and raw[0] == scope["service_date"]) or
+        if (raw in identities or (raw and raw[0] == scope["service_date"]) or
                 slot(r) in slots or r.get("stored_gtfs_ride_id") in ids or
                 (not raw and civil_day == scope["service_date"])):
             result.append(r)
@@ -101,10 +104,13 @@ def fetch_db(session, scope, max_plans, max_reports):
     # DB stores timezone-naive UTC timestamps (DateTimeWithTimeZone model).
     lower = lower.astimezone(dt.timezone.utc).replace(tzinfo=None)
     upper = upper.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    overnight = any(key and key[0] < date for key in (licensing_slot(p["start_time"]) for p in plans))
+    overnight_prefix = ((date-dt.timedelta(days=1)).isoformat()+"-%" if overnight
+                        else scope["service_date"]+"-%")
     rows = limit_check(execute(REPORT_SQL, {**params, "window_start":lower, "window_end":upper,
-                        "journey_date_prefix": scope["service_date"]+"-%", "limit": max_reports+1}),
+                        "journey_date_prefix": scope["service_date"]+"-%",
+                        "overnight_date_prefix": overnight_prefix, "limit": max_reports+1}),
                        max_reports, "SIRI rows")
-    reports = relevant_reports(plans, rows, scope)
 
     def fix_loader(ids, limit):
         stmt = text(FIX_SQL).bindparams(bindparam("ride_ids", expanding=True))
@@ -112,7 +118,7 @@ def fetch_db(session, scope, max_plans, max_reports):
         for row in session.execute(stmt, {"ride_ids": ids, "fix_limit": limit}).mappings():
             result[row["ride_id"]].append(dict(row))
         return result
-    return plans, reports, fix_loader
+    return plans, rows, fix_loader
 
 
 def fetch_replay(path, scope, max_plans, max_reports):
@@ -123,7 +129,7 @@ def fetch_replay(path, scope, max_plans, max_reports):
     plans = limit_check(data["plans"], max_plans, "planned rows")
     if not all(in_scope(p, scope["service_date"], scope["operator_ref"], scope["line_ref"]) for p in plans):
         raise ValueError("out-of-scope plan in replay")
-    reports = relevant_reports(plans, limit_check(data["reports"], max_reports, "SIRI rows"), scope)
+    reports = limit_check(data["reports"], max_reports, "SIRI rows")
     fixes = defaultdict(list)
     for row in data["fixes"]:
         fixes[row["ride_id"]].append(row)

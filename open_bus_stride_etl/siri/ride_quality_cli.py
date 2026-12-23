@@ -6,10 +6,11 @@ import tempfile
 from pathlib import Path
 
 from .ride_quality import VERSION, assess, canonical_json, digest, summarize
-from .ride_quality_source import fetch_db, fetch_replay
+from .ride_quality_source import fetch_db, fetch_replay, relevant_reports
 
 
 def write_report(path, scope, source, plans, reports, fix_loader, fix_limit, bridge=None, mapping_metadata=None):
+    reports = relevant_reports(plans, reports, scope, bridge=bridge)
     records, unmatched = assess(plans, reports, fix_loader, bridge=bridge, fix_limit=fix_limit)
     report = {"schema_version": VERSION, "algorithm_version": VERSION, "scope": scope,
               "source": source, "fix_limit": fix_limit, "mapping": mapping_metadata,
@@ -53,6 +54,8 @@ def run(service_date, operator_ref, line_ref, output, replay=None, max_plans=200
         with open(replay, encoding="utf-8") as f:
             replay_metadata = json.load(f)
             backend = replay_metadata.get("backend")
+        if trip_id_to_date and (replay_metadata.get("report_scope_version") != 3 or not replay_metadata.get("mapping")):
+            raise ValueError("mapped replay requires fresh version-3 collection with the archived mapping")
         if backend not in (None, "stride", "stride-lite"):
             raise ValueError("unsupported replay backend")
         source = "replay:" + backend if backend else "replay"
