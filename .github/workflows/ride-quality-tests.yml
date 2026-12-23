@@ -1,0 +1,23 @@
+name: Ride quality tests
+on:
+  pull_request:
+    paths:
+      - 'open_bus_stride_etl/siri/ride_quality*.py'
+      - 'open_bus_stride_etl/siri/cli.py'
+      - 'scripts/build_ride_quality_replay.py'
+      - 'tests/test_ride_quality.py'
+      - '.github/workflows/ride-quality-tests.yml'
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - run: python -m pip install click==7.1.2 pytz==2021.1
+      - run: python -m unittest discover -s tests -v

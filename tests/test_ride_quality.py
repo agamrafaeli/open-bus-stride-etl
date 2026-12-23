@@ -1,0 +1,240 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from click.testing import CliRunner
+from open_bus_stride_etl.siri.cli import siri
+from open_bus_stride_etl.siri.ride_quality import assess, summarize
+from open_bus_stride_etl.siri.ride_quality_cli import write_report
+from open_bus_stride_etl.siri.ride_quality_source import fetch_replay, relevant_reports
+
+SCOPE = {"service_date": "2026-12-07", "operator_ref": 5, "line_ref": 39}
+
+
+def plan(i=1, journey="100_071226", start="2026-12-07T08:00:00+00:00", end="2026-12-07T08:05:00+00:00"):
+    return dict(id=i, gtfs_route_id=19, journey_ref=journey, service_date=SCOPE["service_date"],
+                operator_ref=5, line_ref=39, start_time=start, end_time=end)
+
+
+def report(i=10, journey="2026-12-07-100", start="2026-12-07T08:00:00+00:00", stored=1):
+    return dict(id=i, journey_ref=journey, operator_ref=5, line_ref=39, start_time=start,
+                stored_gtfs_ride_id=stored, first_fix_id=101, last_fix_id=103)
+
+
+def fix(i, minute, lon=34.8, ride_id=10, state="loaded"):
+    return dict(id=i, ride_id=ride_id, recorded_at_time="2026-12-07T08:{:02d}:00Z".format(minute),
+                lat=32.08, lon=lon, snapshot_id="2026/12/07/08/{:02d}".format(minute), snapshot_status=state)
+
+
+def good_fixes():
+    return [fix(101, 0), fix(102, 2, 34.801), fix(103, 4, 34.802)]
+
+
+def loader(fixes):
+    def load(ids, limit):
+        return {i: [f for f in fixes if f["ride_id"] == i][:limit] for i in ids}
+    return load
+
+
+class RideQualityTest(unittest.TestCase):
+    def evaluate(self, plans=None, reports=None, fixes=None, limit=2000):
+        return assess([plan()] if plans is None else plans, [report()] if reports is None else reports,
+                      loader(good_fixes() if fixes is None else fixes), fix_limit=limit)
+
+    def test_exact_and_ready(self):
+        rows, unmatched = self.evaluate()
+        self.assertEqual(rows[0]["match"]["status"], "exact_single")
+        self.assertEqual(rows[0]["gps"]["status"], "ready_for_geometry")
+        self.assertEqual(rows[0]["gps"]["planned_time_overlap_fraction"], .8)
+        self.assertEqual(unmatched, [])
+
+    def test_missing_report_stays_in_denominator(self):
+        rows, unmatched = self.evaluate(reports=[])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["match"]["reasons"], ["no-exact-report"])
+        self.assertEqual(summarize(rows, unmatched)["planned_count"], 1)
+
+    def test_two_plans_two_same_clock_reports_not_cartesian(self):
+        rows, other = self.evaluate(plans=[plan(), plan(2, "200_071226")],
+                                    reports=[report(), report(20, "2026-12-07-200", stored=2)])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r["match"]["siri_ride_id"] for r in rows], [10, 20])
+        self.assertEqual([r["match"]["same_slot_report_count"] for r in rows], [2, 2])
+
+    def test_same_time_different_identity_no_guess(self):
+        rows, other = self.evaluate(reports=[report(journey="2026-12-07-200")])
+        self.assertIn("same-slot-without-exact-identity", rows[0]["match"]["reasons"])
+        self.assertEqual(len(other), 1)
+        self.assertEqual(rows[0]["match"]["stored_link_status"], "single_same_slot")
+
+    def test_duplicate_planned_identity_not_selected(self):
+        rows, other = self.evaluate(plans=[plan(), plan(2)])
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all("ambiguous-planned-identity" in r["match"]["reasons"] for r in rows))
+        self.assertEqual(len(other), 1)
+
+    def test_multiple_exact_assignments_abstain(self):
+        rows, other = self.evaluate(reports=[report(), report(20)])
+        self.assertIn("multiple-exact-assignments", rows[0]["match"]["reasons"])
+        self.assertEqual(len(other), 2)
+
+    def test_plus_24_hours_not_exact(self):
+        rows, _ = self.evaluate(reports=[report(start="2026-12-08T08:00:00Z")])
+        self.assertEqual(rows[0]["match"]["reasons"], ["identity-time-mismatch"])
+
+    def test_stored_link_conflict(self):
+        rows, _ = self.evaluate(reports=[report(stored=123)])
+        self.assertIn("stored-link-conflict", rows[0]["match"]["reasons"])
+
+    def test_invalid_plan_timestamp(self):
+        rows, _ = self.evaluate(plans=[plan(end="2026-12-07T07:59:00Z")])
+        self.assertIn("invalid-plan", rows[0]["match"]["reasons"])
+
+    def test_overnight_keeps_service_date(self):
+        p = plan(start="2026-12-08T00:00:00Z", end="2026-12-08T00:10:00Z")
+        r = report(start="2026-12-08T00:00:00Z")
+        rows, _ = self.evaluate(plans=[p], reports=[r], fixes=[])
+        self.assertEqual(rows[0]["match"]["status"], "exact_single")
+        self.assertEqual(rows[0]["service_date"], "2026-12-07")
+
+    def test_malformed_and_sentinel_refs(self):
+        for ref in ["0_071226", "100_081226", "", None]:
+            with self.subTest(ref=ref):
+                rows, _ = self.evaluate(plans=[plan(journey=ref)])
+                self.assertIn("invalid-plan", rows[0]["match"]["reasons"])
+
+    def test_gps_missing_or_bad_stays_unknown(self):
+        for fixes, reason in [
+            ([], "no-pings"), ([fix(101, 0), fix(103, 4)], "gps-gap"),
+            ([fix(101, 0), fix(102, 2), fix(103, 4)], "no-spatial-movement"),
+            ([fix(101, 0), fix(102, 2, float("nan")), fix(103, 4)], "invalid-fix"),
+            ([fix(101, 0), fix(102, 2, 35.8), fix(103, 4)], "impossible-speed"),
+            ([fix(101, 0), fix(102, 0, 34.9), fix(103, 4)], "conflicting-simultaneous-fixes"),
+            ([fix(101, 0), fix(102, 2, state="error"), fix(103, 4)], "snapshot-not-confirmed-loaded"),
+        ]:
+            with self.subTest(reason=reason):
+                rows, _ = self.evaluate(fixes=fixes)
+                self.assertIn(reason, rows[0]["gps"]["reasons"])
+                self.assertEqual(rows[0]["gps"]["status"], "unknown")
+
+    def test_capped_raw_rows(self):
+        rows, _ = self.evaluate(limit=3)
+        self.assertIn("fix-cap", rows[0]["gps"]["reasons"])
+
+    def test_late_fix_changes_version_even_if_legacy_boundary_stale(self):
+        rows, _ = self.evaluate()
+        revised, _ = self.evaluate(fixes=good_fixes()+[fix(104, 6, 34.803)])
+        self.assertNotEqual(rows[0]["gps"]["fix_input_sha256"], revised[0]["gps"]["fix_input_sha256"])
+        self.assertIn("stale-or-conflicting-legacy-boundaries", revised[0]["gps"]["reasons"])
+
+    def test_order_invariant(self):
+        rows, unmatched = self.evaluate()
+        rev, other = self.evaluate(fixes=list(reversed(good_fixes())))
+        self.assertEqual((rows, unmatched), (rev, other))
+
+    def test_empty_plan_scope_has_null_fraction(self):
+        rows, other = self.evaluate(plans=[])
+        self.assertEqual(rows, [])
+        self.assertEqual(len(other), 1)
+        self.assertIsNone(summarize(rows, other)["ready_fraction"])
+
+    def test_duplicate_ids_fail_whole_scope(self):
+        with self.assertRaises(ValueError):
+            self.evaluate(plans=[plan(), plan()])
+
+    def test_outside_scope_reports_filtered_but_same_slot_mismatch_kept(self):
+        wrong_date = report(11, journey="2026-12-08-100", start="2026-12-08T08:00:00Z", stored=None)
+        same_slot = report(12, journey="2026-12-08-100", stored=None)
+        self.assertEqual([r["id"] for r in relevant_reports([plan()], [wrong_date, same_slot], SCOPE)], [12])
+
+    def test_cli_and_atomic_output_no_overwrite(self):
+        data = {"scope": SCOPE, "complete_scope": True, "plans": [plan(), plan(2, "200_071226")],
+                "reports": [report()], "fixes": good_fixes(), "fetched_assignment_ids": [10]}
+        with tempfile.TemporaryDirectory() as d:
+            src, out = Path(d)/"replay.json", Path(d)/"report.json"
+            src.write_text(json.dumps(data))
+            args = ["ride-quality", "--service-date", SCOPE["service_date"], "--operator-ref", "5",
+                    "--line-ref", "39", "--replay", str(src), "--output", str(out)]
+            result = CliRunner().invoke(siri, args)
+            self.assertEqual(result.exit_code, 0, result.output)
+            artifact = json.loads(out.read_text())
+            self.assertEqual(artifact["summary"]["planned_count"], 2)
+            self.assertEqual(len(artifact["results"]), 2)
+            original = out.read_bytes()
+            result = CliRunner().invoke(siri, args)
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertEqual(out.read_bytes(), original)
+
+    def test_incomplete_replay_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d)/"replay.json"
+            src.write_text(json.dumps({"scope": SCOPE, "complete_scope": False}))
+            with self.assertRaises(ValueError):
+                fetch_replay(src, SCOPE, 100, 100)
+
+    def test_missing_archive_fetch_no_artefact(self):
+        data = {"scope": SCOPE, "complete_scope": True, "plans": [plan()], "reports": [report()],
+                "fixes": [], "fetched_assignment_ids": []}
+        with tempfile.TemporaryDirectory() as d:
+            src, out = Path(d)/"replay.json", Path(d)/"report.json"
+            src.write_text(json.dumps(data))
+            p, r, f = fetch_replay(src, SCOPE, 100, 100)
+            with self.assertRaises(ValueError):
+                write_report(out, SCOPE, "replay", p, r, f, 2000)
+            self.assertFalse(out.exists())
+
+
+class SourceSQLTest(unittest.TestCase):
+    """Exercise the actual read queries against a small relational fixture.
+
+    PostgreSQL transaction semantics still belong to integration deployment.
+    SQLite accepts these select statements after expanding IN bind placeholders.
+    """
+    def test_query_scope_and_per_assignment_cap(self):
+        import sqlite3
+        from open_bus_stride_etl.siri.ride_quality_source import PLAN_SQL, REPORT_SQL, FIX_SQL, GTFS_STATUS_SQL
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+        CREATE TABLE gtfs_route(id INTEGER, date TEXT, operator_ref INTEGER, line_ref INTEGER, route_type TEXT);
+        CREATE TABLE gtfs_ride(id INTEGER, gtfs_route_id INTEGER, journey_ref TEXT, start_time TEXT, end_time TEXT);
+        CREATE TABLE siri_route(id INTEGER, operator_ref INTEGER, line_ref INTEGER);
+        CREATE TABLE siri_ride(id INTEGER, siri_route_id INTEGER, journey_ref TEXT, scheduled_start_time TEXT,
+            gtfs_ride_id INTEGER, first_vehicle_location_id INTEGER, last_vehicle_location_id INTEGER);
+        CREATE TABLE siri_ride_stop(id INTEGER, siri_ride_id INTEGER);
+        CREATE TABLE siri_vehicle_location(id INTEGER, siri_ride_stop_id INTEGER, recorded_at_time TEXT,
+            lat REAL, lon REAL, siri_snapshot_id INTEGER);
+        CREATE TABLE siri_snapshot(id INTEGER, snapshot_id TEXT, etl_status TEXT);
+        CREATE TABLE gtfs_data(date TEXT, processing_success BOOLEAN, processing_used_stride_date TEXT);
+        INSERT INTO gtfs_route VALUES (1,'2026-12-07',5,39,'3'),(2,'2026-12-07',6,39,'3'),(3,'2026-12-07',5,39,'2');
+        INSERT INTO gtfs_ride VALUES (1,1,'100_071226','2026-12-07T08:00:00Z','2026-12-07T08:10:00Z'),
+          (2,1,'200_071226','2026-12-08T00:00:00Z','2026-12-08T00:10:00Z'),
+          (3,2,'300_071226','2026-12-07T08:00:00Z','2026-12-07T08:10:00Z'),
+          (4,3,'400_071226','2026-12-07T08:00:00Z','2026-12-07T08:10:00Z');
+        INSERT INTO siri_route VALUES (1,5,39),(2,6,39);
+        INSERT INTO siri_ride VALUES (10,1,'2026-12-07-100','2026-12-07T08:00:00Z',1,101,103),
+          (20,1,'2026-12-07-200','2026-12-08T00:00:00Z',2,201,203),
+          (30,2,'2026-12-07-300','2026-12-07T08:00:00Z',3,301,303);
+        INSERT INTO siri_ride_stop VALUES (11,10),(12,10),(21,20);
+        INSERT INTO siri_snapshot VALUES (1,'2026/12/07/08/00','loaded');
+        INSERT INTO siri_vehicle_location VALUES (101,11,'2026-12-07T08:00:00Z',32,34,1),
+          (102,11,'2026-12-07T08:02:00Z',32,34,1),(103,12,'2026-12-07T08:04:00Z',32,34,1),
+          (201,21,'2026-12-08T00:00:00Z',32,34,1),(202,21,'2026-12-08T00:02:00Z',32,34,1);
+        INSERT INTO gtfs_data VALUES ('2026-12-07',1,NULL);
+        """)
+        params = {**SCOPE, "limit": 100, "window_start": "2026-12-06",
+                  "window_end": "2026-12-09", "journey_date_prefix": "2026-12-07-%"}
+        plans = [dict(r) for r in db.execute(PLAN_SQL, params)]
+        reports = [dict(r) for r in db.execute(REPORT_SQL, params)]
+        self.assertEqual([p["id"] for p in plans], [1, 2])
+        self.assertEqual([r["id"] for r in reports], [10, 20])
+        self.assertEqual(len(list(db.execute(GTFS_STATUS_SQL, params))), 1)
+        sql = FIX_SQL.replace("IN :ride_ids", "IN (:first, :second)")
+        fixes = [dict(r) for r in db.execute(sql, {"first": 10, "second": 20, "fix_limit": 2})]
+        self.assertEqual([r["id"] for r in fixes], [101, 102, 201, 202])
+        self.assertTrue(all(r["snapshot_status"] == "loaded" for r in fixes))
+
+
+if __name__ == "__main__":
+    unittest.main()

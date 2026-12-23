@@ -52,3 +52,21 @@ def storage_backup_cleanup():
     """Backup and cleanup SIRI storage"""
     from .storage_backup_cleanup import main
     main()
+
+
+@siri.command()
+@click.option('--service-date', type=click.DateTime(formats=['%Y-%m-%d']), required=True)
+@click.option('--operator-ref', type=click.IntRange(min=1), required=True)
+@click.option('--line-ref', type=click.IntRange(min=1))
+@click.option('--output', type=click.Path(dir_okay=False), required=True)
+@click.option('--replay', type=click.Path(exists=True, dir_okay=False))
+@click.option('--max-plans', type=click.IntRange(min=1, max=20000), default=2000, show_default=True)
+@click.option('--max-reports', type=click.IntRange(min=1, max=50000), default=10000, show_default=True)
+@click.option('--fix-limit', type=click.IntRange(min=2, max=10000), default=2000, show_default=True)
+def ride_quality(service_date, **kwargs):
+    """Measure one operator/service-day's planned-trip evidence, read-only."""
+    from .ride_quality_cli import run
+    try:
+        run(service_date=service_date.date().isoformat(), **kwargs)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc))

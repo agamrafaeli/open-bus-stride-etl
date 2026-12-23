@@ -58,3 +58,10 @@ See the CLI help message for available tasks
 ```
 open-bus-stride-etl --help
 ```
+
+## Experimental ride-evidence quality diagnostic
+
+See [docs/ride-quality.md](docs/ride-quality.md) for the read-only, manually run
+`siri ride-quality` command, reproducible bounded replay, output contract and
+offline tests. It measures data readiness, not service execution. It is not
+scheduled and changes no database tables.
