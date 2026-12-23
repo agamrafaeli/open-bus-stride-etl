@@ -8,6 +8,7 @@ from open_bus_stride_etl.siri.cli import siri
 from open_bus_stride_etl.siri.ride_quality import assess, summarize
 from open_bus_stride_etl.siri.ride_quality_cli import write_report
 from open_bus_stride_etl.siri.ride_quality_source import fetch_replay, relevant_reports
+from open_bus_stride_etl.siri.trip_id_bridge import licensing_slot, index_rows, load_bridge
 
 SCOPE = {"service_date": "2026-12-07", "operator_ref": 5, "line_ref": 39}
 
@@ -38,13 +39,20 @@ def loader(fixes):
 
 
 class RideQualityTest(unittest.TestCase):
-    def evaluate(self, plans=None, reports=None, fixes=None, limit=2000):
-        return assess([plan()] if plans is None else plans, [report()] if reports is None else reports,
-                      loader(good_fixes() if fixes is None else fixes), fix_limit=limit)
+    def evaluate(self, plans=None, reports=None, fixes=None, limit=2000, bridge="default"):
+        plans = [plan()] if plans is None else plans
+        if bridge == "default":
+            bridge = {}
+            for p in plans:
+                key = licensing_slot(p.get("start_time"))
+                if key:
+                    bridge[(key[0].isoformat(), p["line_ref"], key[1])] = ["100"]
+        return assess(plans, [report()] if reports is None else reports,
+                      loader(good_fixes() if fixes is None else fixes), bridge=bridge, fix_limit=limit)
 
     def test_exact_and_ready(self):
         rows, unmatched = self.evaluate()
-        self.assertEqual(rows[0]["match"]["status"], "exact_single")
+        self.assertEqual(rows[0]["match"]["status"], "mapped_single")
         self.assertEqual(rows[0]["gps"]["status"], "ready_for_geometry")
         self.assertEqual(rows[0]["gps"]["planned_time_overlap_fraction"], .8)
         self.assertEqual(unmatched, [])
@@ -59,7 +67,8 @@ class RideQualityTest(unittest.TestCase):
         rows, other = self.evaluate(plans=[plan(), plan(2, "200_071226")],
                                     reports=[report(), report(20, "2026-12-07-200", stored=2)])
         self.assertEqual(len(rows), 2)
-        self.assertEqual([r["match"]["siri_ride_id"] for r in rows], [10, 20])
+        self.assertEqual([r["match"]["siri_ride_id"] for r in rows], [None, None])
+        self.assertTrue(all("ambiguous-planned-identity" in r["match"]["reasons"] for r in rows))
         self.assertEqual([r["match"]["same_slot_report_count"] for r in rows], [2, 2])
 
     def test_same_time_different_identity_no_guess(self):
@@ -95,14 +104,58 @@ class RideQualityTest(unittest.TestCase):
         p = plan(start="2026-12-08T00:00:00Z", end="2026-12-08T00:10:00Z")
         r = report(start="2026-12-08T00:00:00Z")
         rows, _ = self.evaluate(plans=[p], reports=[r], fixes=[])
-        self.assertEqual(rows[0]["match"]["status"], "exact_single")
+        self.assertEqual(rows[0]["match"]["status"], "mapped_single")
         self.assertEqual(rows[0]["service_date"], "2026-12-07")
 
-    def test_malformed_and_sentinel_refs(self):
-        for ref in ["0_071226", "100_081226", "", None]:
-            with self.subTest(ref=ref):
-                rows, _ = self.evaluate(plans=[plan(journey=ref)])
-                self.assertIn("invalid-plan", rows[0]["match"]["reasons"])
+    def test_opaque_gtfs_id_is_not_licensing_id(self):
+        rows, _ = self.evaluate(plans=[plan(journey="opaque_schedule_id_011226")])
+        self.assertEqual(rows[0]["match"]["status"], "mapped_single")
+        self.assertEqual(rows[0]["match"]["direct_ref_agreement_count"], 0)
+        for ref in ["", None]:
+            rows, _ = self.evaluate(plans=[plan(journey=ref)])
+            self.assertIn("invalid-plan", rows[0]["match"]["reasons"])
+        rows, _ = self.evaluate(reports=[report(journey="2026-12-07-0")])
+        self.assertEqual(rows[0]["match"]["status"], "unknown")
+
+    def test_missing_bridge_never_promotes_prefix_coincidence(self):
+        rows, _ = self.evaluate(bridge=None)
+        self.assertEqual(rows[0]["match"]["status"], "unknown")
+        self.assertEqual(rows[0]["match"]["direct_ref_agreement_count"], 1)
+        self.assertIn("mapping-unavailable", rows[0]["match"]["reasons"])
+        self.assertEqual(rows[0]["gps"]["status"], "not_assessed")
+
+    def test_multiple_official_ids_same_slot_abstain(self):
+        date, minute = licensing_slot(plan()["start_time"])
+        rows, _ = self.evaluate(bridge={(date.isoformat(), 39, minute): ["100", "200"]})
+        self.assertIn("ambiguous-mapping", rows[0]["match"]["reasons"])
+
+    def test_bridge_28_hour_day_and_weekday(self):
+        p = plan(start="2026-12-08T00:00:00Z", end="2026-12-08T00:10:00Z")
+        row = {"LineDetailRecordId":"39", "FromDate":"07/12/2026 00:00:00",
+               "Todate":"07/12/2026 00:00:00", "TripId":"101",
+               "DayInWeek":"2", "DepartureTime":"26:00"}
+        self.assertEqual(index_rows([row], [p]), {("2026-12-07", 39, 1560): ["101"]})
+        self.assertEqual(index_rows([{**row, "DayInWeek":"3"}], [p]), {})
+        self.assertEqual(index_rows([row, {**row,"TripId":"102"}], [p]),
+                         {("2026-12-07", 39, 1560): ["101","102"]})
+        rows, _ = self.evaluate(plans=[p], reports=[report(journey="2026-12-08-101", start=p["start_time"])],
+                                bridge=index_rows([row],[p]), fixes=[])
+        self.assertEqual(rows[0]["match"]["status"], "unknown")
+
+    def test_mapping_zip_and_capture_date(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"TripIdToDate.zip"
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("TripIdToDate.txt",
+                           "LineDetailRecordId,FromDate,Todate,TripId,DayInWeek,DepartureTime\n"
+                           "39,07/12/2026 00:00:00,07/12/2026 00:00:00,100,2,10:00\n")
+            bridge, metadata = load_bridge(path, SCOPE["service_date"], SCOPE["service_date"], [plan()])
+            self.assertEqual(bridge, {("2026-12-07", 39, 600): ["100"]})
+            self.assertEqual(len(metadata["sha256"]), 64)
+            with self.assertRaises(ValueError):
+                load_bridge(path, "2026-12-08", "2026-12-07", [plan()])
+
 
     def test_gps_missing_or_bad_stays_unknown(self):
         for fixes, reason in [
@@ -181,7 +234,7 @@ class RideQualityTest(unittest.TestCase):
             src.write_text(json.dumps(data))
             p, r, f = fetch_replay(src, SCOPE, 100, 100)
             with self.assertRaises(ValueError):
-                write_report(out, SCOPE, "replay", p, r, f, 2000)
+                write_report(out, SCOPE, "replay", p, r, f, 2000, bridge={("2026-12-07", 39, 600): ["100"]})
             self.assertFalse(out.exists())
 
 

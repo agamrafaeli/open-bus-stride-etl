@@ -6,7 +6,7 @@ import math
 import re
 from collections import Counter, defaultdict
 
-VERSION = 1
+VERSION = 2
 MAX_GAP_SECONDS = 180
 MAX_SPEED_MPS = 40
 UTC = dt.timezone.utc
@@ -65,18 +65,27 @@ def index_unique(rows, name):
     return result
 
 
-def plan_identity(plan):
-    service_date = day(plan.get("service_date"))
+def direct_ref_identity(plan):
+    """Unvalidated coincidence of string prefixes, retained as a diagnostic only."""
     ref = PLAN_REF.fullmatch(str(plan.get("journey_ref") or ""))
-    try:
-        date_code = dt.date.fromisoformat(service_date).strftime("%d%m%y")
-    except (ValueError, TypeError):
+    service_date = day(plan.get("service_date"))
+    if not ref or int(ref[1]) == 0:
         return None
-    if not ref or ref[2] != date_code or int(ref[1]) == 0:
+    return (service_date, plan.get("operator_ref"), plan.get("line_ref"), ref[1])
+
+
+def plan_identity(plan, bridge):
+    from .trip_id_bridge import licensing_slot
+    if bridge is None:
         return None
-    if not positive_id(plan.get("operator_ref")) or not positive_id(plan.get("line_ref")):
+    slot_key = licensing_slot(plan.get("start_time"))
+    if not slot_key:
         return None
-    return (service_date, plan["operator_ref"], plan["line_ref"], ref[1])
+    date, minute = slot_key
+    trip_ids = bridge.get((date.isoformat(), plan.get("line_ref"), minute), [])
+    if len(trip_ids) != 1:
+        return None
+    return (date.isoformat(), plan.get("operator_ref"), plan.get("line_ref"), trip_ids[0])
 
 
 def siri_identity(report):
@@ -89,7 +98,7 @@ def siri_identity(report):
         return None
     if not positive_id(report.get("operator_ref")) or not positive_id(report.get("line_ref")):
         return None
-    return (ref[1], report["operator_ref"], report["line_ref"], ref[2])
+    return (ref[1], report["operator_ref"], report["line_ref"], str(int(ref[2])))
 
 
 def slot(row):
@@ -201,7 +210,7 @@ def report_fingerprint(r):
     return {k: utc_text(v) if k == "start_time" else v for k, v in r.items() if k != "vehicle_ref"}
 
 
-def assess(plans, reports, fix_loader, *, fix_limit=2000):
+def assess(plans, reports, fix_loader, *, bridge=None, fix_limit=2000):
     """One result per plan and independent accounting of unmatched reports.
 
     fix_loader receives IDs of unique exact identity-and-time assignments only,
@@ -213,8 +222,9 @@ def assess(plans, reports, fix_loader, *, fix_limit=2000):
         defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
     )
     for plan in plans.values():
-        if plan_identity(plan):
-            plans_by_identity[plan_identity(plan)].append(plan)
+        identity = plan_identity(plan, bridge)
+        if identity:
+            plans_by_identity[identity].append(plan)
     for report in reports.values():
         if siri_identity(report):
             reports_by_identity[siri_identity(report)].append(report)
@@ -225,21 +235,31 @@ def assess(plans, reports, fix_loader, *, fix_limit=2000):
     selected = {}
     records = []
     for plan_id, plan in sorted(plans.items()):
-        identity = plan_identity(plan)
+        identity = plan_identity(plan, bridge)
+        direct_identity = direct_ref_identity(plan)
         start, end = timestamp(plan.get("start_time")), timestamp(plan.get("end_time"))
-        same_identity = reports_by_identity.get(identity, [])
+        same_identity = reports_by_identity.get(identity, []) if identity else []
+        direct_matches = [r for r in reports_by_identity.get(direct_identity, []) if slot(r) == slot(plan)] if direct_identity and slot(plan) else []
         same_slot = reports_by_slot.get(slot(plan), [])
         exact = [r for r in same_identity if slot(r) == slot(plan)] if slot(plan) else []
         stored = reports_by_stored.get(plan_id, [])
         stored_slot = [r for r in stored if slot(r) == slot(plan)] if slot(plan) else []
         reasons = []
-        if not identity or not start or not end or end <= start:
+        if (not plan.get("journey_ref") or not positive_id(plan.get("operator_ref"))
+                or not positive_id(plan.get("line_ref")) or not start or not end or end <= start):
             reasons.append("invalid-plan")
+        if bridge is None:
+            reasons.append("mapping-unavailable")
+        elif not identity:
+            from .trip_id_bridge import licensing_slot
+            lslot = licensing_slot(plan.get("start_time"))
+            candidates = bridge.get((lslot[0].isoformat(), plan.get("line_ref"), lslot[1]), []) if lslot else []
+            reasons.append("ambiguous-mapping" if len(candidates) > 1 else "no-unique-mapping")
         if identity and len(plans_by_identity[identity]) != 1:
             reasons.append("ambiguous-planned-identity")
         if len(exact) > 1:
             reasons.append("multiple-exact-assignments")
-        elif not exact:
+        elif not exact and identity:
             if same_identity:
                 reasons.append("identity-time-mismatch")
             elif same_slot:
@@ -254,7 +274,10 @@ def assess(plans, reports, fix_loader, *, fix_limit=2000):
             reasons.append("stored-link-conflict")
         if len(exact) == 1 and any(r["id"] != exact[0]["id"] for r in stored):
             reasons.append("competing-stored-assignment")
-        match = {"status": "unknown" if reasons else "exact_single",
+        match = {"status": "unknown" if reasons else "mapped_single",
+                 "direct_ref_agreement_count": len(direct_matches),
+                 "mapped_licensing_date": identity[0] if identity else None,
+                 "mapped_trip_id": identity[3] if identity else None,
                  "reasons": sorted(set(reasons)),
                  "same_identity_report_count": len(same_identity),
                  "same_slot_report_count": len(same_slot),
@@ -270,8 +293,8 @@ def assess(plans, reports, fix_loader, *, fix_limit=2000):
                "operator_ref": plan.get("operator_ref"), "line_ref": plan.get("line_ref"),
                "gtfs_route_id": plan.get("gtfs_route_id"), "gtfs_journey_ref": plan.get("journey_ref"),
                "planned_start_time": utc_text(start), "planned_end_time": utc_text(end),
-               "match": match, "gps": {"status": "not_assessed", "reasons": ["no_unique_exact_match"]}}
-        evidence = {r["id"]: r for r in same_identity + same_slot + stored}
+               "match": match, "gps": {"status": "not_assessed", "reasons": ["no_unique_mapped_match"]}}
+        evidence = {r["id"]: r for r in same_identity + same_slot + stored + direct_matches}
         rec["match_input_sha256"] = digest({"plan": rec.copy(), "reports": [
             report_fingerprint(evidence[k]) for k in sorted(evidence)]})
         if not reasons:
@@ -288,7 +311,7 @@ def assess(plans, reports, fix_loader, *, fix_limit=2000):
             rec["gps"] = gps_quality(plan, report, rows.get(ride_id, []), fix_limit)
     unmatched = [{"siri_ride_id": r["id"], "operator_ref": r.get("operator_ref"),
                   "line_ref": r.get("line_ref"), "scheduled_start_time": utc_text(r.get("start_time")),
-                  "reason": "not_unique_exact_assignment",
+                  "reason": "not_unique_mapped_assignment",
                   "input_sha256": digest(report_fingerprint(r))}
                  for rid, r in sorted(reports.items()) if rid not in selected]
     return records, unmatched
@@ -299,6 +322,7 @@ def summarize(records, unmatched):
     gps = Counter(r["gps"]["status"] for r in records)
     return {"planned_count": len(records), "unmatched_assignment_count": len(unmatched),
             "match_status_counts": dict(matches), "gps_status_counts": dict(gps),
+            "direct_ref_agreement_plans": sum(r["match"]["direct_ref_agreement_count"] > 0 for r in records),
             "stored_link_status_counts": dict(Counter(r["match"]["stored_link_status"] for r in records)),
             "match_reasons": dict(Counter(reason for r in records for reason in r["match"]["reasons"])),
             "gps_reasons": dict(Counter(reason for r in records for reason in r["gps"]["reasons"])),

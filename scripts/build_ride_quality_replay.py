@@ -21,6 +21,7 @@ import pytz
 
 from open_bus_stride_etl.siri.ride_quality import assess
 from open_bus_stride_etl.siri.ride_quality_source import relevant_reports
+from open_bus_stride_etl.siri.trip_id_bridge import load_bridge
 
 
 
@@ -31,6 +32,8 @@ def main():
     ap.add_argument("--service-date", required=True)
     ap.add_argument("--operator-ref", type=int, required=True)
     ap.add_argument("--line-ref", type=int, required=True, help="Internal line_ref, not displayed line number")
+    ap.add_argument("--trip-id-to-date", type=Path)
+    ap.add_argument("--mapping-feed-date")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--budget", type=int, default=35)
     args = ap.parse_args()
@@ -84,9 +87,12 @@ def main():
     reports = relevant_reports(plans, [report(row) for row in get("/siri_rides/list", {
         "siri_route__line_refs": args.line_ref, "scheduled_start_time_from": lo.isoformat(),
         "scheduled_start_time_to": (hi-dt.timedelta(milliseconds=1)).isoformat()}, 10000)], scope)
-    # Preflight selects exact assignments without downloading any location data.
-    results, _ = assess(plans, reports, lambda ids, limit: {})
-    eligible = [x["match"]["siri_ride_id"] for x in results if x["match"]["status"] == "exact_single"]
+    if bool(args.trip_id_to_date) != bool(args.mapping_feed_date):
+        ap.error("provide both mapping path and capture date")
+    bridge, metadata = load_bridge(args.trip_id_to_date, args.mapping_feed_date, args.service_date, plans) if args.trip_id_to_date else (None, None)
+    # Preflight selects only official-mapping-supported unique assignments.
+    results, _ = assess(plans, reports, lambda ids, limit: {}, bridge=bridge)
+    eligible = [x["match"]["siri_ride_id"] for x in results if x["match"]["status"] == "mapped_single"]
     raw = []
     for i in range(0, len(eligible), 20):
         ids = eligible[i:i+20]
@@ -105,7 +111,7 @@ def main():
               "snapshot_status": snapshots.get(r.get("siri_snapshot__snapshot_id"))} for r in raw]
     data = {"scope": scope, "complete_scope": True, "backend": args.backend, "plans": plans,
             "reports": reports, "fetched_assignment_ids": eligible, "fixes": fixes,
-            "request_count": count}
+            "request_count": count, "mapping": metadata}
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(data, f, sort_keys=True)
     print("plans", len(plans), "reports", len(reports), "exact eligible", len(eligible),

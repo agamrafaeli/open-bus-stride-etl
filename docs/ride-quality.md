@@ -39,7 +39,7 @@ planned rides, 10,000 SIRI rows and 2,000 fixes per assignment by default.
 A plan/report cap aborts the whole artifact; a fix cap leaves that ride
 unknown. CLI safety caps can be raised within explicit limits, but use small
 partitions when measuring performance. Location queries use batches of 50
-assignments; only unique corroborated matches are inspected. Do not schedule
+assignments; only unique matches verified through the official mapping are inspected. Do not schedule
 nationwide runs before DB integration and load benchmarking.
 
 An offline replay uses the same classifier and CLI, no DB or network. A
@@ -73,6 +73,24 @@ python -c 'from open_bus_stride_etl.siri.cli import siri; siri()' \
 python -m unittest discover -s tests -v
 ```
 
+## Required mapping for an identity claim
+
+[Official GTFS developer specification §§2.6 and 4](https://www.gov.il/BlobFolder/generalpage/gtfs_general_transit_feed_specifications/he/GTFS_Developer_Information_2024.11.21b.pdf#page=13) explicitly distinguishes the opaque trips.txt trip_id (its date suffix is not meaningful) from the daily licensing TripId used by SIRI. **Never compare the numeric prefix of trip_id to DatedVehicleJourneyRef as proof of identity.** A direct-ref agreement is diagnostic only.
+
+Supply the matching archived TripIdToDate CSV or ZIP using both flags
+`--trip-id-to-date /path/TripIdToDate.zip --mapping-feed-date 2026-12-07`
+on the CLI and the public API collector. Feed date is caller-attested and must match
+the requested GTFS service date; the tool records a SHA-256. The bridge streams
+the relevant line/departure slots and uses FromDate/ToDate, DayInWeek,
+LineDetailRecordId and DepartureTime. It maps before-04:00 local starts to the
+previous licensing day and 24:00–27:59 values, requiring exact minute alignment.
+It abstains for duplicate/ambiguous mapping rows, multiple plan rows in one
+slot, missing mapping, invalid values, and SIRI frame/date/time disagreement.
+No mapping file means no identity claim or GPS inspection; the stored-link and
+same-slot diagnostics remain available. Do not use a current file to map an old
+GTFS plan. Same-date archive availability and origin provenance must be verified
+in integration; filename alone proves neither.
+
 ## Data contract
 
 Input: a bounded GTFS service-date scope plus SIRI reports and raw fix rows.
@@ -84,7 +102,7 @@ The collector generates this format; deterministic synthetic examples are in
 tests/test_ride_quality.py. A backend's response is not an independent
 observation of actual service.
 
-Output (local JSON, schema_version=1, algorithm_version=1):
+Output (local JSON, schema_version=2, algorithm_version=2):
 - `scope`, `source`, `fix_limit`, `generated_at_utc`, `artifact_sha256`.
   The fingerprint is SHA-256 of sorted canonical JSON excluding the fingerprint
   itself and generation timestamp. It changes with relevant input/evidence;
@@ -94,19 +112,19 @@ Output (local JSON, schema_version=1, algorithm_version=1):
   GTFS journey ref, planned start/end UTC, match quality, GPS preflight and
   match_input_sha256. IDs are backend-local. Do not merge artifacts across
   backend namespaces solely on numeric IDs.
-- `match.status`: exact_single or unknown. Exact_single requires recognized
-  GTFS ref DatedVehicleJourneyRef_ddmmyy and SIRI ref YYYY-MM-DD-DatedVehicleJourneyRef,
-  same service date, operator/line and UTC scheduled time, exactly one
-  planned identity and exactly one report. Zero/malformed refs, multiple
-  assignments, competing stored links and conflicts abstain. The pattern is
-  consistent with existing ETL conversion and published SM spec; **a mismatch
-  is a diagnostics signal, not proof the Ministry sent incorrect data**.
-  Feed revisions or downstream transformation require raw archive auditing.
+- `match.status`: mapped_single or unknown. Mapped_single requires exactly one
+  official bridge row for the planned departure, exactly one planned identity
+  and exactly one SIRI assignment matching the licensing identifier,
+  licensing date, operator/line and scheduled UTC time. The optional mapping
+  provenance is recorded. Unknown includes mapping-unavailable, no-unique-mapping,
+  ambiguous-mapping, duplicate plans/reports, mismatched times and competing
+  stored links. `direct_ref_agreement_count` is prefix coincidence only; never
+  use it as identity corroboration.
 - `match.stored_link_status`: single_same_slot, multiple_or_time_mismatch,
   or none. Separately reports legacy link count and exact same-time legacy link
   count; this is a weaker association than independent identity comparison.
   The field may be absent/stale; no synthetic fallback is written to DB.
-- `gps.status`: not_assessed (not unique exact match), unknown, or
+- `gps.status`: not_assessed (not unique mapped match), unknown, or
   ready_for_geometry. The last means passes this preflight, not necessarily
   that the partial-route detector can assess it. Counts raw/distinct fixes,
   distinct timestamps and coordinates, invalid fixes, observed first/last time,
@@ -116,7 +134,7 @@ Output (local JSON, schema_version=1, algorithm_version=1):
   no spatial movement, cap, no overlap, stale/missing stored boundaries,
   missing or non-loaded snapshot status abstain. Cap means observed count is
   a lower bound. No claim of complete capture, peer health or stop service.
-- `unmatched_siri_assignments[]`: scoped report IDs with no unique exact
+- `unmatched_siri_assignments[]`: scoped report IDs with no unique mapped
   result and their input fingerprints, not extra planned trips.
 - `summary`: planned denominator, reason counts (nonexclusive), number of
   unresolved assignments, match and GPS state counts, and ready fraction.
@@ -138,15 +156,21 @@ queries, measure elapsed time/peak RSS/I/O on a realistic operator-day, and
 set per-partition backfill budgets. The offline relational fixture does not
 simulate PostgreSQL query planning or transaction isolation.
 
-One measured diagnostic using public Stride Lite (not a national sample):
-Tunufa 617, line_ref 32542, 2026-12-07, GTFS 78 planned rides, 57 scoped
-SIRI assignments, 2 raw-identity/time exact singles, 52 same-slot but no exact
-identity, 24 no exact report/same slot. Stored-link same-slot single count 50,
-two multiple/mismatch, 26 no stored link. Both exact singles pass GPS preflight,
-55 SIRI assignments remain unresolved. The collector fetched 147 raw fixes
-in 7 GETs (~33 seconds including network), local calculation ~0.05 seconds,
-~16 MiB peak RSS. This deliberately stronger raw-identity gate differs from
-legacy stored link/time rates. No claim these observations are service violations. A second control route (Dan 45, line_ref 2466, same service date) returned 69 planned rides and 72 scoped assignments: all 69 had a single stored same-slot association, zero had a raw-identity/time exact match; all 69 were unassessed for GPS. Two GETs (~10 seconds), local computation ~0.009 seconds. This demonstrates the need for a small raw-source identifier audit before treating the stricter definition as a nationwide quality statistic.
+Two measured diagnostics using public Stride Lite (not a national sample):
+Tunufa 617, line_ref 32542, 2026-12-07: 78 plans, 57 scoped SIRI
+assignments; 50 single legacy same-slot links, two multiple/time mismatch,
+26 no stored link. Dan 45, line_ref 2466, same date: 69 plans, 72 scoped
+assignments; 69 single legacy same-slot links. Those are association metrics,
+not service-performance statistics. There were 2 and 0 direct string-prefix
+agreements respectively: the official specification explains why those are
+NOT an identity metric. A same-day historical TripIdToDate file could not be
+retrieved (archive returned 403; current official URL 503); the bridge parser
+was tested using synthetic official-format rows, including 28-hour days.
+The updated replay marks all 147 plans mapping-unavailable, does not promote
+any to geometry assessment, and does not use prefix disagreement to infer
+any defect. The bounded earlier collection took 7 GETs (~33 seconds) and
+2 GETs (~10 seconds); local computation was under 0.06s and ~16 MiB peak RSS.
+Validate actual archived mapping on a fresh date before production use.
 
 ## Next stages (not implemented here)
 
@@ -154,8 +178,8 @@ Stage 2: pure detector over the versioned result plus full ordered GTFS stops,
 subject trace, independent local peer observations and national snapshot health.
 Keep reason codes and preflight gate distinct from `candidate` and
 `endpoints_observed`. Start with a controlled fixture and freeze thresholds
-before a fresh holdout; audit raw SIRI/GTFS identifiers and feed versions before
-any relaxation.
+before a fresh holdout; verify archived TripIdToDate mapping and SIRI frame/date semantics on real feeds before
+any candidate promotion.
 
 Stage 3: only after measured compatibility and accuracy, an idempotent
 versioned persistence layer, paginated search API, and UI. Plan-level

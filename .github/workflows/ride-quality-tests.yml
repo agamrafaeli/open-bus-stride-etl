@@ -4,6 +4,7 @@ on:
     paths:
       - 'open_bus_stride_etl/siri/ride_quality*.py'
       - 'open_bus_stride_etl/siri/cli.py'
+      - 'open_bus_stride_etl/siri/trip_id_bridge.py'
       - 'scripts/build_ride_quality_replay.py'
       - 'tests/test_ride_quality.py'
       - '.github/workflows/ride-quality-tests.yml'

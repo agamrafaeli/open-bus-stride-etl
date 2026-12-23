@@ -60,6 +60,8 @@ def storage_backup_cleanup():
 @click.option('--line-ref', type=click.IntRange(min=1))
 @click.option('--output', type=click.Path(dir_okay=False), required=True)
 @click.option('--replay', type=click.Path(exists=True, dir_okay=False))
+@click.option('--trip-id-to-date', type=click.Path(exists=True, dir_okay=False), help='Same-date official TripIdToDate CSV or zip.')
+@click.option('--mapping-feed-date', help='Caller-attested capture date YYYY-MM-DD; required with mapping file.')
 @click.option('--max-plans', type=click.IntRange(min=1, max=20000), default=2000, show_default=True)
 @click.option('--max-reports', type=click.IntRange(min=1, max=50000), default=10000, show_default=True)
 @click.option('--fix-limit', type=click.IntRange(min=2, max=10000), default=2000, show_default=True)
